@@ -228,58 +228,97 @@ def get_collate_fn(tokenizer) -> Callable[[List[Dict]], Dict[str, Union[List, to
     return collate_fn
 
 
-def tokenize_batch_element(prompt: str, chosen: str, rejected: str, truncation_mode: str, tokenizer, max_length: int, max_prompt_length: int, rejected_weight=None, chosen_weight=None) -> Dict:
+def _make_chat_messages(prompt: str, response: Optional[str] = None) -> List[Dict[str, str]]:
+    messages = [{'role': 'user', 'content': prompt}]
+    if response is not None:
+        messages.append({'role': 'assistant', 'content': response})
+    return messages
+
+
+def _find_subsequence(sequence: List[int], subsequence: List[int]) -> Optional[int]:
+    if not subsequence:
+        return None
+    for start in range(len(sequence) - len(subsequence) + 1):
+        if sequence[start:start + len(subsequence)] == subsequence:
+            return start
+    return None
+
+
+def _make_sequence_weight(
+    prompt_len: int,
+    sequence_input_ids: List[int],
+    response_input_ids: List[int],
+    response_weight,
+    default_weight: float = 1.0,
+) -> List[float]:
+    weights = [0] * len(sequence_input_ids)
+    response_start = _find_subsequence(sequence_input_ids[prompt_len:], response_input_ids)
+    if response_start is None:
+        response_start = max(0, len(sequence_input_ids) - prompt_len - len(response_input_ids))
+
+    response_start += prompt_len
+    if response_weight is None:
+        response_weight = [default_weight] * len(response_input_ids)
+
+    for offset, weight in enumerate(response_weight):
+        index = response_start + offset
+        if index < len(weights):
+            weights[index] = weight
+
+    return weights
+
+
+def tokenize_batch_element(prompt: str, chosen: str, rejected: str, truncation_mode: str, tokenizer, max_length: int, max_prompt_length: int, rejected_weight=None, chosen_weight=None) -> Optional[Dict]:
     """Tokenize a single batch element.
     
-       At this stage, we don't convert to PyTorch tensors yet; we just handle the truncation
-         in case the prompt + chosen or prompt + rejected responses is/are too long. First
-         we truncate the prompt; if we're still too long, we truncate the chosen/rejected.
-       
-       We also create the labels for the chosen/rejected responses, which are of length equal to
-         the sum of the length of the prompt and the chosen/rejected response, with -100 for the
-         prompt tokens.
+       At this stage, we don't convert to PyTorch tensors yet. We apply the
+         tokenizer chat template to prompt+chosen, prompt+rejected, and prompt
+         alone, then discard samples whose templated sequence exceeds max_length.
+
+       We also create labels for the chosen/rejected responses, with -100 for
+         the prompt tokens.
     """
-    chosen_tokens = tokenizer(chosen, add_special_tokens=False)
-    # len(chosen_tokens['input_ids'])  104
-    rejected_tokens = tokenizer(rejected, add_special_tokens=False)
-    prompt_tokens = tokenizer(prompt, add_special_tokens=False)
+    raw_prompt_tokens = tokenizer(prompt, add_special_tokens=False)
+    raw_chosen_tokens = tokenizer(chosen, add_special_tokens=False)
+    raw_rejected_tokens = tokenizer(rejected, add_special_tokens=False)
 
     if rejected_weight is not None:
-        assert len(rejected_weight) == len(rejected_tokens['input_ids']) 
+        assert len(rejected_weight) == len(raw_rejected_tokens['input_ids'])
     
     if chosen_weight is not None:
-        assert len(chosen_weight) == len(chosen_tokens['input_ids'])
+        assert len(chosen_weight) == len(raw_chosen_tokens['input_ids'])
     
-    assert tokenizer.eos_token_id not in prompt_tokens['input_ids'], f"Prompt contains EOS token: {prompt}"
-    assert tokenizer.eos_token_id not in chosen_tokens['input_ids'], f"Chosen response contains EOS token: {chosen}"
-    assert tokenizer.eos_token_id not in rejected_tokens['input_ids'], f"Rejected response contains EOS token: {rejected}"
+    if (
+        tokenizer.eos_token_id in raw_prompt_tokens['input_ids']
+        or tokenizer.eos_token_id in raw_chosen_tokens['input_ids']
+        or tokenizer.eos_token_id in raw_rejected_tokens['input_ids']
+    ):
+        return None
 
-    chosen_tokens['input_ids'].append(tokenizer.eos_token_id)
-    chosen_tokens['attention_mask'].append(1)
+    prompt_message = _make_chat_messages(prompt)
+    chosen_message = _make_chat_messages(prompt, chosen)
+    rejected_message = _make_chat_messages(prompt, rejected)
 
-    rejected_tokens['input_ids'].append(tokenizer.eos_token_id)
-    rejected_tokens['attention_mask'].append(1)
+    chosen_template_message = tokenizer.apply_chat_template(
+        chosen_message, add_generation_prompt=False, tokenize=False
+    )
+    rejected_template_message = tokenizer.apply_chat_template(
+        rejected_message, add_generation_prompt=False, tokenize=False
+    )
+    prompt_template_message = tokenizer.apply_chat_template(
+        prompt_message, add_generation_prompt=False, tokenize=False
+    )
 
-    longer_response_length = max(len(chosen_tokens['input_ids']), len(rejected_tokens['input_ids']))
+    prompt_tokens = tokenizer(prompt_template_message, add_special_tokens=False)
+    chosen_sequence_tokens = tokenizer(chosen_template_message, add_special_tokens=False)
+    rejected_sequence_tokens = tokenizer(rejected_template_message, add_special_tokens=False)
 
-    # if combined sequence is too long, truncate the prompt
-    if len(prompt_tokens['input_ids']) + longer_response_length > max_length:
-        if truncation_mode == 'keep_start':
-            prompt_tokens = {k: v[:max_prompt_length] for k, v in prompt_tokens.items()}
-        elif truncation_mode == 'keep_end':
-            prompt_tokens = {k: v[-max_prompt_length:] for k, v in prompt_tokens.items()}
-        else:
-            raise ValueError(f'Unknown truncation mode: {truncation_mode}')
+    longer_response_length = max(
+        len(chosen_sequence_tokens['input_ids']), len(rejected_sequence_tokens['input_ids'])
+    )
+    if longer_response_length > max_length:
+        return None
 
-    # if that's still too long, truncate the response
-    if len(prompt_tokens['input_ids']) + longer_response_length > max_length:
-        # print('truncate=====', len(chosen_tokens['input_ids']), len(rejected_tokens['input_ids']))
-        chosen_tokens = {k: v[:max_length - max_prompt_length] for k, v in chosen_tokens.items()}
-        rejected_tokens = {k: v[:max_length - max_prompt_length] for k, v in rejected_tokens.items()}
-
-    # Create labels
-    chosen_sequence_tokens = {k: prompt_tokens[k] + chosen_tokens[k] for k in chosen_tokens}
-    rejected_sequence_tokens = {k: prompt_tokens[k] + rejected_tokens[k] for k in rejected_tokens}
     chosen_sequence_tokens['labels'] = chosen_sequence_tokens['input_ids'][:]
     chosen_sequence_tokens['labels'][:len(prompt_tokens['input_ids'])] = [-100] * len(prompt_tokens['input_ids'])
     rejected_sequence_tokens['labels'] = rejected_sequence_tokens['input_ids'][:]
@@ -287,15 +326,18 @@ def tokenize_batch_element(prompt: str, chosen: str, rejected: str, truncation_m
     
     batch = {}
 
-    if rejected_weight is not None:
-        batch['rejected_weight'] =  [0] * len(prompt_tokens['input_ids']) + rejected_weight[:len(rejected_tokens['input_ids'])-1] + [0]
-    else:
-        batch['rejected_weight'] =  [0] * len(prompt_tokens['input_ids']) + [1]*(len(rejected_tokens['input_ids'])-1) + [0]
-
-    if chosen_weight is not None:
-        batch['chosen_weight'] =  [0] * len(prompt_tokens['input_ids']) + chosen_weight[:len(chosen_tokens['input_ids'])-1] + [0]
-    else:
-        batch['chosen_weight'] =  [0] * len(prompt_tokens['input_ids']) + [1]*(len(chosen_tokens['input_ids'])-1) + [0]
+    batch['rejected_weight'] = _make_sequence_weight(
+        len(prompt_tokens['input_ids']),
+        rejected_sequence_tokens['input_ids'],
+        raw_rejected_tokens['input_ids'],
+        rejected_weight,
+    )
+    batch['chosen_weight'] = _make_sequence_weight(
+        len(prompt_tokens['input_ids']),
+        chosen_sequence_tokens['input_ids'],
+        raw_chosen_tokens['input_ids'],
+        chosen_weight,
+    )
 
     assert len(batch['chosen_weight']) == len(chosen_sequence_tokens['labels'])
     assert len(batch['rejected_weight']) == len(rejected_sequence_tokens['labels'])
@@ -386,6 +428,8 @@ def get_batch_iterator(names: List[str],
                 break
             if sft_mode:
                 batch_element = tokenize_batch_element(prompt, sft_target, sft_target, truncation_mode, tokenizer, max_length, max_prompt_length)
+                if batch_element is None:
+                    continue
                 batch_element = {k: v for k, v in batch_element.items() if 'rejected' not in k}
                 batch.append(batch_element)
                 example_idx += 1
@@ -404,6 +448,8 @@ def get_batch_iterator(names: List[str],
                     rejected_weight_item = rejected_weight[index] if rejected_weight else None
                     chosen_weight_item = chosen_weight[index] if chosen_weight else None
                     batch_element = tokenize_batch_element(prompt, responses[p[0]], responses[p[1]], truncation_mode, tokenizer, max_length, max_prompt_length, rejected_weight_item, chosen_weight_item)
+                    if batch_element is None:
+                        continue
                     batch.append(batch_element)
                     example_idx += 1
                     if len(batch) == batch_size:

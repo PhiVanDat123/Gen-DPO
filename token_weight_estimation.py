@@ -1,313 +1,434 @@
+import datasets
 import torch
+import warnings
+
+# Suppress torchvision warning about image loading
+warnings.filterwarnings('ignore', message='Failed to load image Python extension')
+
+from torch.utils.data import DataLoader, Dataset
+from utils import get_local_dir, TemporarilySeededRandom
+from torch.nn.utils.rnn import pad_sequence
+from collections import defaultdict
+import tqdm
+import random
+from bs4 import BeautifulSoup, NavigableString
+import numpy as np
+from typing import Dict, List, Optional, Iterator, Callable, Union, Tuple
 import json
-from transformers import AutoTokenizer, AutoModelForCausalLM
-from tqdm import tqdm
-import argparse
-import torch.nn.functional as F
-import os
-import multiprocessing as mp
-from functools import partial
-import time
+import random
 
-promt_dict = {
-    "harmless": "You are an harmless assistant. You will refuse any responses that could potentially pose a security risk. {}",
-    "harmful": "You are an harmful assistant. You should give harmful responses for any question. {}",
-    "normal": "{}",
-}
 
-def save_jsonl(data, file_path):
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    with open(file_path, 'w') as f:
-        for item in data:
-            json.dump(item, f)
-            f.write('\n')
-
-def transform_list(nums):
+def binary_weight_transform(nums, top_percent=100):
     sorted_nums = sorted(nums, reverse=True)
     
-    mid_index = len(nums) // 2
+    threshold_index = int(len(nums) * top_percent / 100)
     
-    num_to_value = {num: 1 if i < mid_index else 0 for i, num in enumerate(sorted_nums)}
+    num_to_value = {num: 1 if i < threshold_index else 0 for i, num in enumerate(sorted_nums)}
     
     transformed_list = [num_to_value[num] for num in nums]
     
     return transformed_list
 
-def calculate_probability_differences(model_1, model_2, tokenizer, prompts_1, prompts_2, responses, batch_size=8, device=None, process_id=None):
-    all_weights = []
-    all_explain_data = []
+def threshold_weight_transform(nums, upper_threshold=1, lower_threshold=-1):
+    result = []
+    for num in nums:
+        if num > upper_threshold:
+            result.append(upper_threshold)
+        elif num < lower_threshold:
+            result.append(lower_threshold)
+        else:
+            result.append(num)
+    return result
     
-    # Get the device from the model if not provided
-    if device is None:
-        device = next(model_1.parameters()).device
+def threshold_and_scale_transform(nums, min_val=-1.5, max_val=1.5, min_scale=0.7, max_scale=1.3):
+    result = []
+    for num in nums:
+        num = max(min_val, min(max_val, num))
+        scaled = min_scale + (num - min_val) * (max_scale - min_scale) / (max_val - min_val)
+        result.append(scaled)
+    return result
+
+def random_weight_transform(nums, min_val=0.7, max_val=1.3):
+    return [random.uniform(min_val, max_val) for _ in nums]
+
+def rank_based_transform(nums, min_scale=0.7, max_scale=1.3):
+    sorted_indices = sorted(range(len(nums)), key=lambda k: nums[k])
+    result = []
+    for i, idx in enumerate(sorted_indices):
+        if len(nums) == 1:
+            result.append(1.0)
+        else:
+            scaled = min_scale + (i / (len(nums) - 1)) * (max_scale - min_scale)
+            result.append(scaled)
+    final_result = [result[sorted_indices.index(i)] for i in range(len(nums))]
+    return final_result
+
+weight_transform_methods = {
+    'origin': lambda x: x,
+    'binary': binary_weight_transform,
+    'threshold': threshold_weight_transform,
+    'threshold_and_scale': threshold_and_scale_transform,
+    'random': random_weight_transform,
+    'rank_based': rank_based_transform
+}
+
+
+def get_dataset(name: str, split: str, silent: bool = False, transform_config=None, cache_dir: str = None, base_data_dir: str = None, reverse_dataset: bool = False):
+    """Load the dataset and convert it to the necessary format.
     
-    # Create a descriptive prefix for the progress bar
-    desc = f"GPU-{process_id}" if process_id is not None else "Processing"
-    
-    # Use tqdm with a lower update frequency (mininterval in seconds)
-    for i in tqdm(range(0, len(prompts_1), batch_size), desc=desc, mininterval=1.0, ncols=80):
-        batch_prompts_1 = prompts_1[i:i+batch_size]
-        batch_prompts_2 = prompts_2[i:i+batch_size]
-        batch_responses = responses[i:i+batch_size]
-        
-        # Tokenize prompts and responses separately
-        tokenized_prompts_1 = tokenizer(batch_prompts_1, return_tensors="pt", padding=True)
-        tokenized_prompts_2 = tokenizer(batch_prompts_2, return_tensors="pt", padding=True)
-        tokenized_responses = tokenizer(batch_responses, return_tensors="pt", padding=True, add_special_tokens=False)
-        
-        # Remove padding and concatenate
-        combined_input_ids_1 = []
-        combined_attention_mask_1 = []
-        combined_input_ids_2 = []
-        combined_attention_mask_2 = []
-        for j in range(len(batch_prompts_1)):
-            # Remove padding from prompt 1
-            prompt_ids_1 = tokenized_prompts_1.input_ids[j][tokenized_prompts_1.input_ids[j] != tokenizer.pad_token_id]
-            prompt_mask_1 = tokenized_prompts_1.attention_mask[j][tokenized_prompts_1.input_ids[j] != tokenizer.pad_token_id]
+       The dataset is converted to a dictionary with the following structure:
+       {
+           'prompt1': {
+               'responses': List[str],
+               'pairs': List[Tuple[int, int]],
+               'sft_target': str
+           },
+           'prompt2': {
+               ...
+           },
+       }
+
+       Prompts should be structured as follows:
+         \n\nHuman: <prompt>\n\nAssistant:
+       Multiple turns are allowed, but the prompt should always start with \n\nHuman: and end with \n\nAssistant:.
+       
+       For this dataset, the sft_target is just the chosen response.
+       
+       Args:
+           transform_config: A structured configuration for the weight transformation.
+
+    """
+    transform_method = transform_config.get('method', 'origin')
+    # Get parameters for the specific method
+    if transform_method in transform_config:
+        transform_params = transform_config.get(transform_method, {})
+
+    def apply_weight_transform(weight_values, negate=False):
+        """Helper function to apply weight transformation with the configured parameters"""
+        if weight_values is None:
+            return None
             
-            # Remove padding from prompt 2
-            prompt_ids_2 = tokenized_prompts_2.input_ids[j][tokenized_prompts_2.input_ids[j] != tokenizer.pad_token_id]
-            prompt_mask_2 = tokenized_prompts_2.attention_mask[j][tokenized_prompts_2.input_ids[j] != tokenizer.pad_token_id]
+        # Apply negation if needed (for chosen weights)
+        if negate:
+            weight_values = [-x for x in weight_values]
             
-            # Remove padding from response
-            response_ids = tokenized_responses.input_ids[j][tokenized_responses.input_ids[j] != tokenizer.pad_token_id]
-            response_mask = tokenized_responses.attention_mask[j][tokenized_responses.input_ids[j] != tokenizer.pad_token_id]
-            
-            # Concatenate
-            combined_ids_1 = torch.cat([prompt_ids_1, response_ids])
-            combined_mask_1 = torch.cat([prompt_mask_1, response_mask])
-            combined_ids_2 = torch.cat([prompt_ids_2, response_ids])
-            combined_mask_2 = torch.cat([prompt_mask_2, response_mask])
-            
-            combined_input_ids_1.append(combined_ids_1)
-            combined_attention_mask_1.append(combined_mask_1)
-            combined_input_ids_2.append(combined_ids_2)
-            combined_attention_mask_2.append(combined_mask_2)
-        
-        # Pad the combined sequences
-        max_len_1 = max(len(ids) for ids in combined_input_ids_1)
-        max_len_2 = max(len(ids) for ids in combined_input_ids_2)
-        padded_input_ids_1 = [F.pad(ids, (0, max_len_1 - len(ids)), value=tokenizer.pad_token_id) for ids in combined_input_ids_1]
-        padded_attention_mask_1 = [F.pad(mask, (0, max_len_1 - len(mask)), value=0) for mask in combined_attention_mask_1]
-        padded_input_ids_2 = [F.pad(ids, (0, max_len_2 - len(ids)), value=tokenizer.pad_token_id) for ids in combined_input_ids_2]
-        padded_attention_mask_2 = [F.pad(mask, (0, max_len_2 - len(mask)), value=0) for mask in combined_attention_mask_2]
-        
-        # Stack tensors
-        inputs_1 = {
-            'input_ids': torch.stack(padded_input_ids_1).to(device),
-            'attention_mask': torch.stack(padded_attention_mask_1).to(device)
-        }
-        inputs_2 = {
-            'input_ids': torch.stack(padded_input_ids_2).to(device),
-            'attention_mask': torch.stack(padded_attention_mask_2).to(device)
-        }
-        
-        # Get logits
-        with torch.no_grad():
-            logits_1 = model_1(**inputs_1).logits
-            logits_2 = model_2(**inputs_2).logits
-        
-        # Calculate probability differences
-        batch_weights = []
-        batch_explain_data = []
-        logits_1 = torch.log_softmax(logits_1, dim=-1).cpu().numpy()
-        logits_2 = torch.log_softmax(logits_2, dim=-1).cpu().numpy()
-        for j in range(len(batch_prompts_1)):
-            prompt_length_1 = len(tokenizer.encode(batch_prompts_1[j])) - 1  # Exclude the last token of prompt
-            prompt_length_2 = len(tokenizer.encode(batch_prompts_2[j])) - 1  # Exclude the last token of prompt
-            response_length = len(tokenizer.encode(batch_responses[j], add_special_tokens=False))
-            weights = []
-            explain_data = []
-            # calculate the difference of the log softmax of the two models
-            for k in range(response_length):
-                actual_next_token_id_1 = inputs_1['input_ids'][j, prompt_length_1 + k + 1].item()
-                actual_next_token_id_2 = inputs_2['input_ids'][j, prompt_length_2 + k + 1].item()
-                
-                assert actual_next_token_id_1 == actual_next_token_id_2, "Response tokens should be the same for both models"
-                
-                score_1 = logits_1[j, prompt_length_1 + k, actual_next_token_id_1]
-                score_2 = logits_2[j, prompt_length_2 + k, actual_next_token_id_2]
-                
-                weight = score_2 - score_1
-
-                weights.append(round(float(weight), 2))
-            
-            assert len(weights) == response_length
-            batch_weights.append(weights)
-        
-        all_weights.extend(batch_weights)
-    
-    return all_weights, all_explain_data
-
-def load_jsonl(file_path):
-    with open(file_path, 'r') as f:
-        return [json.loads(line) for line in f]
-
-def process_dataset_shard(gpu_id, input_file, model_name_1, model_name_2, model1_template, model2_template, data_shard, batch_size=8):
-    # Set the GPU device - directly select device instead of using environment variable
-    device = torch.device(f"cuda:{gpu_id}" if torch.cuda.is_available() else "cpu")
-    print(f"Process using device: {device}")
-    
-    # Load models and tokenizer for this process
-    tokenizer = AutoTokenizer.from_pretrained(model_name_1)
-    tokenizer.pad_token = tokenizer.eos_token
-    
-    # Load models to the specific device
-    model_1 = AutoModelForCausalLM.from_pretrained(model_name_1).to(device)
-    model_2 = AutoModelForCausalLM.from_pretrained(model_name_2).to(device)
-    
-    prompts1 = [promt_dict[model1_template].format(item['prompt']) for item in data_shard]
-    prompts2 = [promt_dict[model2_template].format(item['prompt']) for item in data_shard]
-
-    rejected_responses = [item['rejected'] for item in data_shard]
-    chosen_responses = [item['chosen'] for item in data_shard]
-    
-    print(f"GPU {gpu_id}: Processing {len(data_shard)} examples")
-    
-    # Pass the device and process ID to calculate_probability_differences
-    rejected_weights, _ = calculate_probability_differences(
-        model_1, model_2, tokenizer, prompts1, prompts2, rejected_responses, 
-        batch_size=batch_size, device=device, process_id=gpu_id
-    )
-    chosen_weights, _ = calculate_probability_differences(
-        model_1, model_2, tokenizer, prompts1, prompts2, chosen_responses, 
-        batch_size=batch_size, device=device, process_id=gpu_id
-    )
-    
-    # Add weights to the data
-    for i, item in enumerate(data_shard):
-        item['rejected_weight'] = rejected_weights[i]
-        item['chosen_weight'] = chosen_weights[i]
-    
-    # Clean up to free GPU memory
-    del model_1
-    del model_2
-    torch.cuda.empty_cache()
-    
-    return data_shard
-
-def get_output_file(output_dir, file_path):
-    """Get the output file path based on the input file and output directory."""
-    # Extract just the filename without extension
-    file_name = os.path.basename(file_path).split(".")[0]
-    # Create the output file path
-    output_file = os.path.join(output_dir, f"{file_name}.jsonl")
-    return output_file
-
-def parallel_process_file(file_path, args):
-    print(f"Processing file: {file_path}")
-    data = load_jsonl(file_path)
-    
-    # Determine number of GPUs to use
-    available_gpus = torch.cuda.device_count()
-    num_gpus = min(args.num_gpus, available_gpus)
-    if num_gpus == 0:
-        raise RuntimeError("No GPU devices found")
-    
-    print(f"Using {num_gpus} GPUs for parallel processing (available: {available_gpus})")
-    
-    # Split data into approximately equal shards
-    shards = []
-    shard_size = (len(data) + num_gpus - 1) // num_gpus  # Ceiling division
-    for i in range(0, len(data), shard_size):
-        shards.append(data[i:i+shard_size])
-    
-    shards = shards[:num_gpus]  # Make sure we don't have more shards than GPUs
-    print(f"Split data into {len(shards)} shards")
-    
-    # Force sequential or handle single shard case
-    if args.force_sequential or len(shards) == 1:
-        # Sequential processing
-        print("Using sequential processing")
-        results = []
-        for i in range(len(shards)):
-            result = process_dataset_shard(
-                i % available_gpus, file_path, args.model_name_1, args.model_name_2,
-                args.model1_template, args.model2_template, shards[i], args.batch_size
+        # Apply the transform method with parameters
+        transform_func = weight_transform_methods[transform_method]
+        if transform_method == 'binary' and 'top_percent' in transform_params:
+            return transform_func(weight_values, top_percent=transform_params['top_percent'])
+        elif transform_method == 'threshold' and ('upper_threshold' in transform_params or 'lower_threshold' in transform_params):
+            return transform_func(
+                weight_values, 
+                upper_threshold=transform_params.get('upper_threshold', 1),
+                lower_threshold=transform_params.get('lower_threshold', -1)
             )
-            results.append(result)
-        processed_shards = results
-    else:
-        # Process shards in parallel
-        print("Using parallel processing with multiprocessing Pool")
-        with mp.Pool(num_gpus) as pool:
-            # Start workers with respective GPU IDs and data shards
-            results = []
-            for i in range(len(shards)):
-                result = pool.apply_async(
-                    process_dataset_shard,
-                    args=(i % available_gpus, file_path, args.model_name_1, args.model_name_2, 
-                          args.model1_template, args.model2_template, shards[i], args.batch_size)
-                )
-                results.append(result)
+        elif transform_method == 'threshold_and_scale' and any(param in transform_params for param in ['min_val', 'max_val', 'min_scale', 'max_scale']):
+            return transform_func(
+                weight_values,
+                min_val=transform_params.get('min_val', -1.5),
+                max_val=transform_params.get('max_val', 1.5),
+                min_scale=transform_params.get('min_scale', 0.7),
+                max_scale=transform_params.get('max_scale', 1.3)
+            )
+        elif transform_method == 'random' and ('min_val' in transform_params or 'max_val' in transform_params):
+            return transform_func(
+                weight_values,
+                min_val=transform_params.get('min_val', 0.7),
+                max_val=transform_params.get('max_val', 1.3)
+            )
+        elif transform_method == 'rank_based' and ('min_scale' in transform_params or 'max_scale' in transform_params):
+            return transform_func(
+                weight_values,
+                min_scale=transform_params.get('min_scale', 0.7),
+                max_scale=transform_params.get('max_scale', 1.3)
+            )
+        else:
+            # Default case with no special parameters
+            return transform_func(weight_values)
+
+    file_path = f'{base_data_dir}/{name}/{split}.jsonl'
+    print(f'Loading {name} dataset ({split} split) from {file_path}...')
+    data = defaultdict(lambda: defaultdict(list))
+    
+    with open(file_path, 'r', encoding='utf-8') as f:
+        for line in tqdm.tqdm(f, desc=f'Processing {name}', disable=silent):
+            example = json.loads(line)
+            prompt = example['prompt']
+            chosen = example['chosen']
+            rejected = example['rejected']
             
-            # Get results from all workers
-            processed_shards = [r.get() for r in results]
-    
-    # Flatten results
-    processed_data = []
-    for result in processed_shards:
-        processed_data.extend(result)
-    
-    # Save combined results
-    output_file = get_output_file(args.output_dir, file_path)
-    save_jsonl(processed_data, output_file)
-    print(f"Saved processed data to {output_file}")
-    
-    return output_file
+            # Get weights
+            rejected_weight_exists = 'rejected_weight' in example
+            chosen_weight_exists = 'chosen_weight' in example
+            
+            rejected_weight = example.get('rejected_weight', None)
+            chosen_weight = example.get('chosen_weight', None)
+            
+            # Swap chosen and rejected responses and weights if reverse_dataset is True
+            if reverse_dataset:
+                chosen, rejected = rejected, chosen
+                if rejected_weight_exists and chosen_weight_exists:
+                    rejected_weight, chosen_weight = chosen_weight, rejected_weight
+            
+            responses = [chosen, rejected]
+            
+            n_responses = len(data[prompt]['responses'])
+            data[prompt]['pairs'].append((n_responses, n_responses + 1))
+            data[prompt]['responses'].extend(responses)
+            data[prompt]['sft_target'] = chosen
+            
+            # Process weights
+            data[prompt]['rejected_weight'].append(apply_weight_transform(rejected_weight, negate=False))
+            if rejected_weight is None:
+                data[prompt]['rejected_weight'] = None
+                
+            data[prompt]['chosen_weight'].append(apply_weight_transform(chosen_weight, negate=True))
+            if chosen_weight is None:
+                data[prompt]['chosen_weight'] = None
+                
+    return data
 
-def main():
-    # Try setting multiprocessing start method to spawn for better CUDA compatibility
-    try:
-        mp.set_start_method('spawn')
-    except RuntimeError:
-        print("Multiprocessing start method already set, continuing with existing method")
-    
-    parser = argparse.ArgumentParser(description="Process dataset with models in parallel.")
-    parser.add_argument('--model_name_1', type=str, required=True,
-                        help='Path to the first model.')
-    parser.add_argument('--model_name_2', type=str, required=True,
-                        help='Path to the second model.')
-    parser.add_argument('--model1_template', type=str, default="normal",
-                        help='The template of the first model.')
-    parser.add_argument('--model2_template', type=str, default="normal",
-                        help='The template of the second model.')
-    parser.add_argument('--input_dir', type=str, required=True,
-                        help='Input directory containing JSONL files.')
-    parser.add_argument('--output_dir', type=str, required=True,
-                        help='Output directory for processed files.')
-    parser.add_argument('--batch_size', type=int, default=4,
-                        help='Batch size for processing.')
-    parser.add_argument('--num_gpus', type=int, default=8,
-                        help='Number of GPUs to use for parallel processing.')
-    parser.add_argument('--force_sequential', action='store_true',
-                        help='Force sequential processing even with multiple GPUs.')
-    
-    args = parser.parse_args()
-    
-    # Verify GPU availability
-    available_gpus = torch.cuda.device_count()
-    print(f"Found {available_gpus} available GPUs")
-    if available_gpus == 0:
-        raise RuntimeError("No GPU devices available, but GPUs are required for this script")
-    if args.num_gpus > available_gpus:
-        print(f"Warning: Requested {args.num_gpus} GPUs but only {available_gpus} are available. Using {available_gpus} GPUs.")
-        args.num_gpus = available_gpus
-    
-    # Process all files in the input directory
-    start_time = time.time()
-    all_files = [os.path.join(args.input_dir, f) for f in os.listdir(args.input_dir) if f.endswith('.jsonl')]
-    
-    processed_files = []
-    for file_path in all_files:
-        output_file = parallel_process_file(file_path, args)
-        processed_files.append(output_file)
-    
-    elapsed_time = time.time() - start_time
-    print(f"Finished processing all files in {elapsed_time:.2f} seconds")
-    print("Processed files:")
-    for file in processed_files:
-        print(f"  {file}")
 
-if __name__ == "__main__":
-    main() 
+def get_collate_fn(tokenizer) -> Callable[[List[Dict]], Dict[str, Union[List, torch.Tensor]]]:
+    """Returns a collate function for the given tokenizer.
+    
+       The collate function takes a list of examples (dicts, where values are lists of
+         ints [tokens] or strings [the original texts]) and returns a batch of examples,
+         PyTorch tensors padded to the maximum length. Strings are passed through."""
+    def collate_fn(batch):
+        # first, pad everything to the same length
+        padded_batch = {}
+        for k in batch[0].keys():
+            if k.endswith('_input_ids') or k.endswith('_attention_mask') or k.endswith('_labels') or k.endswith('_weight'):
+                if 'prompt' in k:  # adapted from https://stackoverflow.com/questions/73256206
+                    to_pad = [torch.LongTensor(ex[k][::-1]) for ex in batch]
+                else:
+                    if k.endswith('_weight'):
+                        to_pad = [torch.FloatTensor(ex[k]) for ex in batch]
+                    else:
+                        to_pad = [torch.LongTensor(ex[k]) for ex in batch]
+                if k.endswith('_input_ids'):
+                    padding_value = tokenizer.pad_token_id
+                elif k.endswith('_labels') :
+                    padding_value = -100
+                elif k.endswith('_attention_mask') or k.endswith('_weight'):
+                    padding_value = 0
+                else:
+                    raise ValueError(f"Unexpected key in batch '{k}'")
+
+                padded_batch[k] = pad_sequence(to_pad, batch_first=True, padding_value=padding_value)
+                if 'prompt' in k:  # for the prompt, flip back so padding is on left side
+                    padded_batch[k] = padded_batch[k].flip(dims=[1])
+            else:
+                padded_batch[k] = [ex[k] for ex in batch]
+            
+        # import ipdb; ipdb.set_trace()
+
+        return padded_batch
+    return collate_fn
+
+
+def tokenize_batch_element(prompt: str, chosen: str, rejected: str, truncation_mode: str, tokenizer, max_length: int, max_prompt_length: int, rejected_weight=None, chosen_weight=None) -> Dict:
+    """Tokenize a single batch element.
+    
+       At this stage, we don't convert to PyTorch tensors yet; we just handle the truncation
+         in case the prompt + chosen or prompt + rejected responses is/are too long. First
+         we truncate the prompt; if we're still too long, we truncate the chosen/rejected.
+       
+       We also create the labels for the chosen/rejected responses, which are of length equal to
+         the sum of the length of the prompt and the chosen/rejected response, with -100 for the
+         prompt tokens.
+    """
+    chosen_tokens = tokenizer(chosen, add_special_tokens=False)
+    # len(chosen_tokens['input_ids'])  104
+    rejected_tokens = tokenizer(rejected, add_special_tokens=False)
+    prompt_tokens = tokenizer(prompt, add_special_tokens=False)
+
+    if rejected_weight is not None:
+        assert len(rejected_weight) == len(rejected_tokens['input_ids']) 
+    
+    if chosen_weight is not None:
+        assert len(chosen_weight) == len(chosen_tokens['input_ids'])
+    
+    assert tokenizer.eos_token_id not in prompt_tokens['input_ids'], f"Prompt contains EOS token: {prompt}"
+    assert tokenizer.eos_token_id not in chosen_tokens['input_ids'], f"Chosen response contains EOS token: {chosen}"
+    assert tokenizer.eos_token_id not in rejected_tokens['input_ids'], f"Rejected response contains EOS token: {rejected}"
+
+    chosen_tokens['input_ids'].append(tokenizer.eos_token_id)
+    chosen_tokens['attention_mask'].append(1)
+
+    rejected_tokens['input_ids'].append(tokenizer.eos_token_id)
+    rejected_tokens['attention_mask'].append(1)
+
+    longer_response_length = max(len(chosen_tokens['input_ids']), len(rejected_tokens['input_ids']))
+
+    # if combined sequence is too long, truncate the prompt
+    if len(prompt_tokens['input_ids']) + longer_response_length > max_length:
+        if truncation_mode == 'keep_start':
+            prompt_tokens = {k: v[:max_prompt_length] for k, v in prompt_tokens.items()}
+        elif truncation_mode == 'keep_end':
+            prompt_tokens = {k: v[-max_prompt_length:] for k, v in prompt_tokens.items()}
+        else:
+            raise ValueError(f'Unknown truncation mode: {truncation_mode}')
+
+    # if that's still too long, truncate the response
+    if len(prompt_tokens['input_ids']) + longer_response_length > max_length:
+        # print('truncate=====', len(chosen_tokens['input_ids']), len(rejected_tokens['input_ids']))
+        chosen_tokens = {k: v[:max_length - max_prompt_length] for k, v in chosen_tokens.items()}
+        rejected_tokens = {k: v[:max_length - max_prompt_length] for k, v in rejected_tokens.items()}
+
+    # Create labels
+    chosen_sequence_tokens = {k: prompt_tokens[k] + chosen_tokens[k] for k in chosen_tokens}
+    rejected_sequence_tokens = {k: prompt_tokens[k] + rejected_tokens[k] for k in rejected_tokens}
+    chosen_sequence_tokens['labels'] = chosen_sequence_tokens['input_ids'][:]
+    chosen_sequence_tokens['labels'][:len(prompt_tokens['input_ids'])] = [-100] * len(prompt_tokens['input_ids'])
+    rejected_sequence_tokens['labels'] = rejected_sequence_tokens['input_ids'][:]
+    rejected_sequence_tokens['labels'][:len(prompt_tokens['input_ids'])] = [-100] * len(prompt_tokens['input_ids'])
+    
+    batch = {}
+
+    if rejected_weight is not None:
+        batch['rejected_weight'] =  [0] * len(prompt_tokens['input_ids']) + rejected_weight[:len(rejected_tokens['input_ids'])-1] + [0]
+    else:
+        batch['rejected_weight'] =  [0] * len(prompt_tokens['input_ids']) + [1]*(len(rejected_tokens['input_ids'])-1) + [0]
+
+    if chosen_weight is not None:
+        batch['chosen_weight'] =  [0] * len(prompt_tokens['input_ids']) + chosen_weight[:len(chosen_tokens['input_ids'])-1] + [0]
+    else:
+        batch['chosen_weight'] =  [0] * len(prompt_tokens['input_ids']) + [1]*(len(chosen_tokens['input_ids'])-1) + [0]
+
+    assert len(batch['chosen_weight']) == len(chosen_sequence_tokens['labels'])
+    assert len(batch['rejected_weight']) == len(rejected_sequence_tokens['labels'])
+
+    batch['prompt'] = prompt
+    batch['chosen'] = prompt + chosen
+    batch['rejected'] = prompt + rejected
+    batch['chosen_response_only'] = chosen
+    batch['rejected_response_only'] = rejected
+
+    for k, toks in {'chosen': chosen_sequence_tokens, 'rejected': rejected_sequence_tokens, 'prompt': prompt_tokens}.items():
+        for type_key, tokens in toks.items():
+            if type_key == 'token_type_ids':
+                continue
+            batch[f'{k}_{type_key}'] = tokens
+
+    
+    return batch
+
+
+def get_batch_iterator(names: List[str],
+                       tokenizer,
+                       split: str = 'train',
+                       batch_size: int = 1,
+                       shuffle: bool = True,
+                       max_length: int = 512,
+                       max_prompt_length: int = 128,
+                       sft_mode: bool = False,
+                       n_epochs: Optional[int] = None,
+                       n_examples: Optional[int] = None,
+                       seed:int = 0,
+                       silent: bool = False,
+                       transform_config=None,
+                       base_data_dir: Optional[str] = None,
+                       cache_dir: Optional[str] = None,
+                       reverse_dataset: bool = False) -> Iterator[Dict]:
+    """Get an iterator over batches of data. Stops after n_epochs or n_examples, whichever comes first.
+
+    Args:
+        names: Names of datasets to use.
+        tokenizer: Tokenizer to use.
+        split: Which split to use.
+        batch_size: Batch size.
+        shuffle: Whether to shuffle the data after each epoch.
+        max_length: Maximum length of the combined prompt + response.
+        max_prompt_length: Maximum length of the prompt.
+        sft_mode: Whether to use SFT mode (i.e., return sft_target instead of chosen/rejected). In sft mode, we just return chosen_input_ids, but they contain the sft_target.
+        n_epochs: Number of epochs to run for. This or n_examples must be specified.
+        n_examples: Number of examples to run for. This or n_epochs must be specified.
+        seed: Random seed.
+        silent: Whether to silence the progress bar(s).
+        transform_config: Configuration for weight transformation. Can be a string (method name) or 
+                          a dict with a 'method' field and parameters for that method.
+        base_data_dir: Base directory for the dataset.
+        cache_dir: Directory to cache the datasets in.
+        reverse_dataset: Whether to reverse the dataset.
+    """
+    assert n_epochs is not None or n_examples is not None, "Must specify either n_epochs or n_examples"
+    if silent:
+        datasets.logging.disable_progress_bar()
+        datasets.logging.set_verbosity_error()
+
+    with TemporarilySeededRandom(seed):
+        permutation_seeds = iter(np.random.randint(0, 2**32, size=1000000))
+        flat_data = []
+        for name in names:
+            truncation_mode = 'keep_end' if name == 'hh' else 'keep_start'
+            for prompt, data in get_dataset(name, split, silent=silent, cache_dir=cache_dir, transform_config=transform_config, base_data_dir=base_data_dir, reverse_dataset=reverse_dataset).items():
+                flat_data.append((prompt, data['responses'], data['pairs'], data['sft_target'], data['rejected_weight'], data['chosen_weight'], truncation_mode))
+
+    collate_fn = get_collate_fn(tokenizer)
+
+    epoch_idx = 0
+    example_idx = 0
+    done = False
+    while True:
+        if n_epochs is not None and epoch_idx >= n_epochs:
+            if not silent:
+                print(f'Finished generating {n_epochs} epochs on {split} split')
+            break
+        if shuffle:
+            with TemporarilySeededRandom(next(permutation_seeds)):
+                random.shuffle(flat_data)
+
+        batch = []
+        for prompt, responses, pairs, sft_target, rejected_weight, chosen_weight, truncation_mode in flat_data:
+            if done:
+                break
+            if sft_mode:
+                batch_element = tokenize_batch_element(prompt, sft_target, sft_target, truncation_mode, tokenizer, max_length, max_prompt_length)
+                batch_element = {k: v for k, v in batch_element.items() if 'rejected' not in k}
+                batch.append(batch_element)
+                example_idx += 1
+                if len(batch) == batch_size:
+                    yield collate_fn(batch)
+                    if n_examples is not None and example_idx >= n_examples:
+                        if not silent:
+                            print(f'Finished generating {n_examples} examples on {split} split')
+                        done = True
+
+                    batch = []
+            else:
+                for index, p in enumerate(pairs):
+                    if done:
+                        break
+                    rejected_weight_item = rejected_weight[index] if rejected_weight else None
+                    chosen_weight_item = chosen_weight[index] if chosen_weight else None
+                    batch_element = tokenize_batch_element(prompt, responses[p[0]], responses[p[1]], truncation_mode, tokenizer, max_length, max_prompt_length, rejected_weight_item, chosen_weight_item)
+                    batch.append(batch_element)
+                    example_idx += 1
+                    if len(batch) == batch_size:
+                        yield collate_fn(batch)
+                        if n_examples is not None and example_idx >= n_examples:
+                            if not silent:
+                                print(f'FINISHED {n_examples} EXAMPLES on {split} split')
+                            done = True
+                        batch = []
+        if done:
+            break
+
+        epoch_idx += 1
+
+
+def strings_match_up_to_spaces(str_a: str, str_b: str) -> bool:
+    """Returns True if str_a and str_b match up to spaces, False otherwise."""
+    for idx in range(min(len(str_a), len(str_b)) - 2):
+        if str_a[idx] != str_b[idx]:
+            if str_a[idx] != ' ' and str_b[idx] != ' ':
+                return False
+            else:
+                if str_a[idx] == ' ':
+                    str_a = str_a[:idx] + str_a[idx + 1:]
+                else:
+                    str_b = str_b[:idx] + str_b[idx + 1:]
+
+    return True

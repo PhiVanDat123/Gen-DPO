@@ -1,0 +1,11 @@
+# do GenDPO preference-based training
+name: gendpo
+
+# gamma in omega(pi_theta(y_t)) = pi_theta(y_t)^2 / (pi_theta(y_t) + gamma)
+gamma: 1.0
+
+# clipping constants for chosen/rejected token ratios
+epsilon_high: 0.2
+epsilon_low: 0.2
+
+token_level: false

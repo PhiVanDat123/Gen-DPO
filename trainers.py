@@ -198,6 +198,17 @@ def preference_loss(policy_chosen_logps: torch.FloatTensor,
     return losses, chosen_rewards, rejected_rewards
 
 
+def gendpo_loss(chosen_values: torch.FloatTensor,
+                rejected_values: torch.FloatTensor) -> Tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]:
+    logits = chosen_values - rejected_values
+    losses = -F.logsigmoid(logits)
+
+    chosen_rewards = chosen_values.detach()
+    rejected_rewards = rejected_values.detach()
+
+    return losses, chosen_rewards, rejected_rewards
+
+
 def _get_batch_logps(logits: torch.FloatTensor, labels: torch.LongTensor, weights: torch.FloatTensor=None, average_log_prob: bool = False, token_level: bool = False) -> torch.FloatTensor:
     """Compute the log probabilities of the given labels under the given logits.
 
@@ -230,6 +241,41 @@ def _get_batch_logps(logits: torch.FloatTensor, labels: torch.LongTensor, weight
         return batch_logps/loss_mask.sum(-1)
     else:
         return batch_logps
+
+
+def _get_batch_gendpo_values(logits: torch.FloatTensor,
+                             reference_logits: torch.FloatTensor,
+                             labels: torch.LongTensor,
+                             gamma: float = 1.0,
+                             epsilon_high: float = 0.1,
+                             epsilon_low: float = 0.1,
+                             use_high_clip: bool = True) -> Tuple[torch.FloatTensor, torch.FloatTensor]:
+    assert logits.shape[:-1] == labels.shape
+    assert reference_logits.shape[:-1] == labels.shape
+
+    labels = labels[:, 1:].clone()
+    logits = logits[:, :-1, :]
+    reference_logits = reference_logits[:, :-1, :]
+    loss_mask = (labels != -100)
+
+    labels[labels == -100] = 0
+
+    token_logps = torch.gather(logits.log_softmax(-1), dim=2, index=labels.unsqueeze(2)).squeeze(2)
+    reference_token_logps = torch.gather(reference_logits.log_softmax(-1), dim=2, index=labels.unsqueeze(2)).squeeze(2)
+
+    pi_theta = token_logps.exp()
+    ratios = (token_logps - reference_token_logps).exp()
+    omega = pi_theta.square() / (pi_theta + gamma)
+
+    if use_high_clip:
+        clipped_ratios = torch.minimum(ratios, torch.full_like(ratios, 1 + epsilon_high))
+    else:
+        clipped_ratios = torch.maximum(ratios, torch.full_like(ratios, 1 - epsilon_low))
+
+    values = (omega * clipped_ratios * loss_mask).sum(-1)
+    logps = (token_logps * loss_mask).sum(-1)
+
+    return values, logps
 
 
 def _get_batch_logps_tisdpo(logits: torch.FloatTensor, reference_logits: torch.FloatTensor, labels: torch.LongTensor, weights: torch.FloatTensor=None, average_log_prob: bool = False) -> torch.FloatTensor:
@@ -366,7 +412,7 @@ class BasicTrainer(object):
             policy_output = self.policy.generate(
                 batch['prompt_input_ids'], attention_mask=batch['prompt_attention_mask'], max_length=self.config.max_length, do_sample=True, pad_token_id=self.tokenizer.pad_token_id)
 
-        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
             ctx = lambda: (FSDP.summon_full_params(self.reference_model, writeback=False, recurse=False) if 'FSDP' in self.config.trainer else contextlib.nullcontext())
             with ctx():
                 reference_output = self.reference_model.generate(
@@ -376,7 +422,7 @@ class BasicTrainer(object):
         policy_output = all_gather_if_needed(policy_output, self.rank, self.world_size)
         policy_output_decoded = self.tokenizer.batch_decode(policy_output, skip_special_tokens=True)
 
-        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
             reference_output = pad_to_length(reference_output, self.config.max_length, self.tokenizer.pad_token_id)
             reference_output = all_gather_if_needed(reference_output, self.rank, self.world_size)
             reference_output_decoded = self.tokenizer.batch_decode(reference_output, skip_special_tokens=True)
@@ -426,6 +472,47 @@ class BasicTrainer(object):
 
         return chosen_logps_margin, rejected_logps_margin, chosen_position_kl, rejected_position_kl, \
             chosen_logps, rejected_logps
+
+    def gendpo_concatenated_forward(self, model: nn.Module, reference_model: nn.Module,
+                                    batch: Dict[str, Union[List, torch.LongTensor]],
+                                    gamma: float = 1.0,
+                                    epsilon_high: float = 0.1,
+                                    epsilon_low: float = 0.1):
+        concatenated_batch = concatenated_inputs(batch)
+        all_logits = model(concatenated_batch['concatenated_input_ids'],
+                           attention_mask=concatenated_batch['concatenated_attention_mask']).logits.to(torch.float32)
+
+        with torch.no_grad():
+            reference_all_logits = reference_model(concatenated_batch['concatenated_input_ids'],
+                                                   attention_mask=concatenated_batch[
+                                                       'concatenated_attention_mask']).logits.to(torch.float32)
+
+        all_chosen_style_values, all_logps = _get_batch_gendpo_values(
+            all_logits,
+            reference_all_logits,
+            concatenated_batch['concatenated_labels'],
+            gamma=gamma,
+            epsilon_high=epsilon_high,
+            epsilon_low=epsilon_low,
+            use_high_clip=True,
+        )
+        all_rejected_style_values, _ = _get_batch_gendpo_values(
+            all_logits,
+            reference_all_logits,
+            concatenated_batch['concatenated_labels'],
+            gamma=gamma,
+            epsilon_high=epsilon_high,
+            epsilon_low=epsilon_low,
+            use_high_clip=False,
+        )
+
+        batch_size = batch['chosen_input_ids'].shape[0]
+        chosen_values = all_chosen_style_values[:batch_size]
+        rejected_values = all_rejected_style_values[batch_size:]
+        chosen_logps = all_logps[:batch_size].detach()
+        rejected_logps = all_logps[batch_size:].detach()
+
+        return chosen_values, rejected_values, chosen_logps, rejected_logps
     
     def tdpo_concatenated_forward(self, model: nn.Module, reference_model: nn.Module,
                                   batch: Dict[str, Union[List, torch.LongTensor]]):
@@ -543,6 +630,30 @@ class BasicTrainer(object):
 
             policy_rejected_logps = all_gather_if_needed(policy_rejected_logps.detach(), self.rank, self.world_size)
             metrics[f'logps_{train_test}/rejected'] = policy_rejected_logps.cpu().numpy().tolist()
+        elif loss_config.name == 'gendpo':
+            chosen_values, rejected_values, policy_chosen_logps, policy_rejected_logps = self.gendpo_concatenated_forward(
+                self.policy,
+                self.reference_model,
+                batch,
+                gamma=loss_config.get('gamma', 1.0),
+                epsilon_high=loss_config.get('epsilon_high', loss_config.get('epsilon_h', 0.1)),
+                epsilon_low=loss_config.get('epsilon_low', loss_config.get('epsilon_l', 0.1)),
+            )
+            losses, chosen_rewards, rejected_rewards = gendpo_loss(chosen_values, rejected_values)
+
+            reward_accuracies = (chosen_rewards > rejected_rewards).float()
+
+            chosen_rewards = all_gather_if_needed(chosen_rewards, self.rank, self.world_size)
+            rejected_rewards = all_gather_if_needed(rejected_rewards, self.rank, self.world_size)
+            reward_accuracies = all_gather_if_needed(reward_accuracies, self.rank, self.world_size)
+
+            metrics[f'rewards_{train_test}/chosen'] = chosen_rewards.cpu().numpy().tolist()
+            metrics[f'rewards_{train_test}/rejected'] = rejected_rewards.cpu().numpy().tolist()
+            metrics[f'rewards_{train_test}/accuracies'] = reward_accuracies.cpu().numpy().tolist()
+            metrics[f'rewards_{train_test}/margins'] = (chosen_rewards - rejected_rewards).cpu().numpy().tolist()
+
+            policy_rejected_logps = all_gather_if_needed(policy_rejected_logps.detach(), self.rank, self.world_size)
+            metrics[f'logps_{train_test}/rejected'] = policy_rejected_logps.cpu().numpy().tolist()
 
         elif loss_config.name == 'sft':
             policy_chosen_logits = self.policy(batch['chosen_input_ids'], attention_mask=batch['chosen_attention_mask']).logits.to(torch.float32)
@@ -569,7 +680,7 @@ class BasicTrainer(object):
         np.random.seed(self.seed)
         random.seed(self.seed)
 
-        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
             self.reference_model.eval()
 
         self.example_counter = 0
@@ -586,7 +697,7 @@ class BasicTrainer(object):
                 if self.config.sample_during_eval:
                     all_policy_samples, all_reference_samples = [], []
                     policy_text_table = wandb.Table(columns=["step", "prompt", "sample"])
-                    if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+                    if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
                         reference_text_table = wandb.Table(columns=["step", "prompt", "sample"])
 
                 for eval_batch in (tqdm.tqdm(self.eval_batches, desc='Computing eval metrics') if self.rank == 0 else self.eval_batches):
@@ -613,7 +724,7 @@ class BasicTrainer(object):
 
                         for prompt, sample in zip(eval_batch['prompt'], policy_samples):
                             policy_text_table.add_data(self.example_counter, prompt, sample)
-                        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+                        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
                             for prompt, sample in zip(eval_batch['prompt'], reference_samples):
                                 reference_text_table.add_data(self.example_counter, prompt, sample)
 
@@ -621,7 +732,7 @@ class BasicTrainer(object):
                 rank0_print(f'eval after {self.example_counter}: {formatted_dict(mean_eval_metrics)}')
                 if self.config.sample_during_eval:                    
                     rank0_print(json.dumps(all_policy_samples[:10], indent=2))
-                    if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+                    if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
                         rank0_print(json.dumps(all_reference_samples[:10], indent=2))
 
                 if self.config.wandb.enabled and self.rank == 0:
@@ -629,7 +740,7 @@ class BasicTrainer(object):
 
                     if self.config.sample_during_eval:
                         wandb.log({"policy_samples": policy_text_table}, step=self.example_counter)
-                        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+                        if self.config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
                             wandb.log({"reference_samples": reference_text_table}, step=self.example_counter)
 
             #### END EVALUATION ####
@@ -773,7 +884,7 @@ class FSDPTrainer(BasicTrainer):
                 apply_activation_checkpointing(self.policy, checkpoint_wrapper_fn=non_reentrant_wrapper, check_fn=check_fn)
                 rank0_print('FSDP activation checkpointing enabled!')
 
-        if config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+        if config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
             rank0_print('Sharding reference model...')
             self.reference_model = FSDP(reference_model, **shared_fsdp_kwargs)
         
@@ -834,7 +945,7 @@ class TensorParallelTrainer(BasicTrainer):
         
         rank0_print('Sharding policy...')
         self.policy = tp.tensor_parallel(policy, sharded=True)
-        if config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo'}:
+        if config.loss.name in {'dpo', 'ipo', 'tdpo', 'tisdpo', 'gendpo'}:
             rank0_print('Sharding reference model...')
             self.reference_model = tp.tensor_parallel(reference_model, sharded=False)
 
