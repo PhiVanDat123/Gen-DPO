@@ -14,3 +14,7 @@ scripts/TIS-DPO.sh
 models/
 datasets/
 examples/
+.venv/
+logs/
+eval_env/
+wandb/

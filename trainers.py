@@ -19,7 +19,9 @@ from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 import tensor_parallel as tp
 import contextlib
 
-from preference_datasets import get_batch_iterator
+from preference_datasets import get_batch_iterator, get_dataset
+from transformers import get_scheduler
+import math
 from utils import (
     slice_and_move_batch_for_device,
     formatted_dict,
@@ -397,6 +399,18 @@ class BasicTrainer(object):
 
         print(self.transform_config)
         
+        # estimate total training steps for scheduler (required for cosine schedule)
+        if config.n_examples is not None:
+            num_training_steps = math.ceil(config.n_examples / config.batch_size)
+        else:
+            total_examples_in_dataset = 0
+            for name in config.datasets:
+                data = get_dataset(name, 'train', silent=True, transform_config=transform_config, base_data_dir=config.base_data_dir)
+                for _, d in data.items():
+                    total_examples_in_dataset += len(d.get('pairs', []))
+            num_training_steps = max(1, math.ceil(total_examples_in_dataset * config.n_epochs / config.batch_size))
+        self.num_training_steps = int(num_training_steps)
+
         self.train_iterator = get_batch_iterator(**data_iterator_kwargs, split='train', n_epochs=config.n_epochs, n_examples=config.n_examples, batch_size=config.batch_size, silent=rank != 0, transform_config=transform_config)
         rank0_print(f'Loaded train data iterator')
         self.eval_iterator = get_batch_iterator(**data_iterator_kwargs, split='test', n_examples=config.n_eval_examples, batch_size=config.eval_batch_size, silent=rank != 0, transform_config=transform_config)
@@ -674,7 +688,14 @@ class BasicTrainer(object):
 
         rank0_print(f'Using {self.config.optimizer} optimizer')
         self.optimizer = getattr(torch.optim, self.config.optimizer)(self.policy.parameters(), lr=self.config.lr)
-        self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda=lambda step: min(1.0, (step + 1) / (self.config.warmup_steps + 1)))
+        # Use cosine scheduler with 5% warmup period
+        num_warmup_steps = max(1, int(0.05 * self.num_training_steps))
+        self.scheduler = get_scheduler(
+            name="cosine",
+            optimizer=self.optimizer,
+            num_warmup_steps=num_warmup_steps,
+            num_training_steps=self.num_training_steps,
+        )
     
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
